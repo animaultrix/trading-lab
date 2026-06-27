@@ -1,0 +1,29 @@
+# Next.js / Node
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env*
+!frontend/.env.example
+
+# Python / Django futuro
+backend/.venv/
+backend/__pycache__/
+backend/**/*.pyc
+
+engine/.venv/
+engine/__pycache__/
+engine/**/*.pyc
+
+# Entorno
+.env
+.env.*
+!.env.example
+
+# IDE / sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
