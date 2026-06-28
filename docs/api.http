@@ -1,0 +1,15 @@
+### Fake backtest
+POST http://127.0.0.1:8000/api/backtest/fake/
+Content-Type: application/json
+Origin: http://localhost:3000
+
+{
+  "mode": "historical",
+  "exchange": "Binance",
+  "symbol": "BTC/USDT",
+  "timeframe": "1h",
+  "capital": 1000,
+  "risk": 1,
+  "commission": 0.1,
+  "strategyCode": "if sma20 > sma50: buy(0.10)"
+}
