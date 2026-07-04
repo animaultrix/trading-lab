@@ -4,33 +4,40 @@
 
 Trading Lab is an experimental application for testing trading strategies.
 
-The project starts as a local/personal prototype but should be designed so it can grow into a safer public product later.
+The project starts as a local/personal prototype, but it should be designed so it can grow into a safer public product later.
 
-The app will eventually support three modes:
+The application will eventually support three modes:
 
 * Historical: test strategies with past market data.
 * Demo: simulate live/paper trading without real money.
 * Real: execute real orders only after strong safety controls exist.
 
-At the current stage, this is only a prototype. Do not connect real exchanges, do not use real API keys, and do not execute user-provided strategy code.
+During the prototype phase, do not connect real exchanges, do not use real API keys, and do not execute user-provided strategy code.
 
 ## Repository structure
 
 * `frontend/`: Next.js + TypeScript + Tailwind.
 * `backend/`: Django + Django REST Framework.
 * `engine/`: future Python trading/backtesting engine.
-* `docs/`: optional project notes and architecture decisions.
+* `docs/`: project notes, API contracts, architecture decisions and planning.
 
-## General rules
+## Working style
 
 * Keep changes small and easy to review.
 * Work on one task at a time.
 * Prefer simple, readable code over clever code.
-* Do not introduce new dependencies unless they are clearly necessary.
-* Explain what files were changed after each task.
-* Include commands to run or test the change.
 * Do not modify unrelated files.
 * Do not refactor large areas unless explicitly asked.
+* Do not introduce new dependencies unless clearly necessary.
+* Inspect the existing code before making assumptions.
+* Preserve the existing visual design unless the task is specifically about redesign.
+* After every change, explain:
+
+  * files changed
+  * what was implemented
+  * how to run it
+  * how to test it
+  * important limitations
 
 ## Security rules
 
@@ -41,9 +48,10 @@ This project may eventually deal with trading and exchange API keys, so security
 * Never commit `.env` files.
 * Never use real exchange credentials in tests or mock data.
 * Never execute user-provided Python code directly.
+* Never use `eval` or `exec` with user-provided strategy code.
 * Treat strategy code as plain text unless a safe sandbox is explicitly implemented later.
 * Strategies must not have direct access to API keys.
-* Strategies should only produce signals such as BUY, SELL, HOLD.
+* Strategies should eventually produce signals such as `BUY`, `SELL` or `HOLD`.
 * A separate risk/order layer should decide whether an order is allowed.
 * Real trading must remain blocked during the prototype phase.
 
@@ -60,13 +68,17 @@ Technology:
 
 Guidelines:
 
-* Keep the current dark professional trading dashboard style.
+* Keep the dark professional trading dashboard style.
 * Historical, Demo and Real modes should share the same visual layout.
-* The Real mode should look blocked or protected during the prototype.
-* Use mock data unless explicitly asked to connect the backend.
-* Keep components readable and reasonably small.
+* The Real mode must look blocked or protected during the prototype.
+* Use mock data unless backend integration is explicitly part of the task.
+* Keep React components readable and reasonably small.
+* Avoid putting the entire dashboard in a single huge `page.tsx`.
+* Prefer extracting dashboard sections into components under `src/components/`.
+* Keep shared frontend types in a clear place, such as `src/lib/types.ts`.
+* Use `NEXT_PUBLIC_API_URL` for browser-side API calls.
+* Never put secrets in `NEXT_PUBLIC_` variables. They are exposed to the browser.
 * Avoid installing UI libraries for now.
-* If data comes from the backend, use `NEXT_PUBLIC_API_URL`.
 
 Useful commands:
 
@@ -91,13 +103,15 @@ Technology:
 
 Guidelines:
 
-* Keep the backend minimal at this stage.
-* Create fake endpoints before real trading logic.
-* `strategyCode` must be accepted only as text.
+* Keep the backend minimal during the prototype.
+* Create fake/mock endpoints before real trading logic.
+* Treat `strategyCode` only as text.
 * Do not execute `strategyCode`.
-* Do not connect to Binance, Kraken or any real exchange yet.
+* Do not connect to Binance, Kraken or any real exchange unless explicitly requested in a future task.
 * Do not create authentication until explicitly requested.
 * Allow CORS from `http://localhost:3000` during local development.
+* Keep API response keys stable and in English, for example `action`, `symbol`, `logs`.
+* UI labels may be in Spanish, but API field names should remain consistent.
 
 Useful commands:
 
@@ -108,76 +122,15 @@ python manage.py runserver
 python manage.py test
 ```
 
-## Current prototype goal
+## Planning and task documents
 
-The immediate goal is:
+Task-specific details should not live permanently in this file.
 
-1. Keep the existing visual Next.js dashboard.
-2. Create a fake Django endpoint:
-   `POST /api/backtest/fake/`
-3. Let the frontend call that endpoint when clicking "Ejecutar prueba".
-4. Return mock metrics, mock trades and mock logs.
-5. Show those results in the frontend.
+Use `docs/` for temporary or evolving project information, such as:
 
-No real trading yet.
+* `docs/api-contracts.md`
+* `docs/jira-plan.md`
+* `docs/current-task.md`
+* `docs/security-strategy-runner.md`
 
-## Expected fake endpoint behavior
-
-Endpoint:
-
-```txt
-POST /api/backtest/fake/
-```
-
-Request body example:
-
-```json
-{
-  "mode": "historical",
-  "exchange": "Binance",
-  "symbol": "BTC/USDT",
-  "timeframe": "1h",
-  "capital": 1000,
-  "risk": 1,
-  "commission": 0.1,
-  "strategyCode": "if sma20 > sma50: buy(0.10)"
-}
-```
-
-Response body example:
-
-```json
-{
-  "status": "completed",
-  "profitPercent": 8.4,
-  "maxDrawdown": -3.2,
-  "tradesCount": 24,
-  "winRate": 58,
-  "trades": [
-    {
-      "date": "2026-06-01 10:00",
-      "action": "BUY",
-      "symbol": "BTC/USDT",
-      "price": 65000,
-      "result": "+1.2%"
-    }
-  ],
-  "logs": [
-    "Backtest fake iniciado",
-    "Estrategia recibida como texto",
-    "No se ha ejecutado código real",
-    "Resultado simulado generado correctamente"
-  ]
-}
-```
-
-## How to respond after making changes
-
-After every change, summarize:
-
-* Files changed.
-* What was implemented.
-* How to run it.
-* How to test it.
-* Any important limitations.
-
+`AGENTS.md` should contain durable project rules. Specific endpoint examples, Jira tickets or sprint goals should go in documentation files or task prompts.
