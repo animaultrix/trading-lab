@@ -1,0 +1,360 @@
+//@version=6
+strategy("Supertrend Donchian V5 - Entradas claras", overlay = true,
+     max_labels_count = 500,
+     initial_capital = 10000,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 70,
+     pyramiding = 0,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.05,
+     slippage = 1,
+     process_orders_on_close = false,
+     calc_on_every_tick = false)
+
+// 1. Configuracion de las bandas (referencia V2)
+periodo = input.int(5, "Periodo ATR", minval = 1, group = "1. Bandas")
+mult = input.float(1.9, "Multiplicador ATR", minval = 0.1, step = 0.1, group = "1. Bandas")
+fuente = input.string("Media del precio (SMA)", "Centro de las bandas",
+     options = ["Media del precio (SMA)", "HL2 original", "EMA de HL2", "WMA de HL2"], group = "1. Bandas")
+metodoATR = input.string("RMA", "Metodo ATR", options = ["RMA", "SMA", "EMA", "WMA"], group = "1. Bandas")
+
+// 2. Adaptacion: unicamente ER direccional en esta primera version.
+modo = input.string("Libre (V2)", "Modo de restriccion",
+     options = ["Libre (V2)", "Clasico", "ER progresivo", "ER binario"], group = "2. Adaptacion ER")
+periodoER = input.int(10, "Periodo ER", minval = 1, group = "2. Adaptacion ER")
+umbralER = input.float(0.60, "ER favorable para libertad maxima", minval = 0.01, maxval = 1.0, step = 0.05, group = "2. Adaptacion ER")
+libMin = input.float(0.0, "Libertad minima", minval = 0.0, maxval = 1.0, step = 0.05, group = "2. Adaptacion ER")
+libMax = input.float(1.0, "Libertad maxima", minval = 0.0, maxval = 1.0, step = 0.05, group = "2. Adaptacion ER")
+
+// 3. Backtest. Las fechas son instantes; el fin es EXCLUSIVO para entradas.
+// Ejemplo BTC diario UTC: fin 2024-01-01 00:00 para incluir 2023 completo.
+usarFechas = input.bool(false, "Limitar backtest por fechas", group = "3. Fechas del backtest")
+desde = input.time(timestamp("01 Jan 2017 00:00 +0000"), "Desde (incluido)", group = "3. Fechas del backtest")
+hasta = input.time(timestamp("01 Jan 2099 00:00 +0000"), "Hasta (exclusivo)", group = "3. Fechas del backtest")
+
+// 4. Entradas Donchian. Long y Short se prueban por separado.
+modoOperacion = input.string("Donchian LONG", "Direccion del backtest", options = ["Donchian LONG", "Donchian SHORT"], group = "4. Entradas Donchian")
+dcPeriodo = input.int(22, "Periodo Donchian", minval = 2, group = "4. Entradas Donchian")
+dcModo = input.string("Rebote confirmado", "Metodo de entrada", options = ["Espera fija", "Rebote confirmado", "Ruptura del canal"], group = "4. Entradas Donchian")
+dcEspera = input.int(2, "Velas de espera tras cruce central", minval = 0, group = "4. Entradas Donchian")
+dcExtra = input.int(8, "Velas adicionales para confirmar rebote", minval = 0, group = "4. Entradas Donchian")
+dcRebote = input.string("Romper extremo anterior", "Confirmacion del rebote", options = ["Cierre mejora", "Romper extremo anterior"], group = "4. Entradas Donchian")
+dcMitad = input.bool(true, "Exigir entrada en mitad favorable", tooltip = "No afecta a Ruptura del canal.", group = "4. Entradas Donchian")
+dcInvalidar = input.bool(true, "Cancelar setup si cierre rompe su extremo inicial", group = "4. Entradas Donchian")
+dcCancelarCentral = input.bool(false, "Cancelar espera si cruza la central en sentido contrario",
+     tooltip = "LONG: cancela la espera si el cierre cruza la central hacia arriba. SHORT: si cruza hacia abajo. Hace falta un nuevo cruce de entrada para volver a contar. No afecta a Ruptura del canal ni a posiciones abiertas.", group = "4. Entradas Donchian")
+
+// 5. Filtro opcional de estructura del canal.
+// Se evalua en la vela candidata a entrada, no en la salida.
+filtroPendiente = input.string("Desactivado", "Filtro de pendiente", options = ["Desactivado", "Evitar canal adverso", "Rebote reforzado"], group = "5. Pendiente del canal")
+periodoPendiente = input.int(5, "Velas para medir pendiente", minval = 1, group = "5. Pendiente del canal")
+periodoRefuerzo = input.int(2, "Extremos previos para rebote reforzado", minval = 2, group = "5. Pendiente del canal")
+
+// 6. Proteccion y confirmacion del Supertrend.
+dcUsarStop = input.bool(true, "Stop Donchian antes de confirmacion ST", group = "6. Gestion")
+dcConservarStop = input.bool(false, "Conservar SL tras confirmar ST", group = "6. Gestion")
+dcBuffer = input.int(0, "Margen adicional del SL (ticks)", minval = 0, group = "6. Gestion")
+maxSinConfirmar = input.int(0, "Max. velas sin confirmar ST (0 = sin limite)", minval = 0,
+     tooltip = "Cuenta desde la vela de ejecucion, incluida. Solo cierra si el ST sigue contrario al cierre de la ultima vela permitida. La orden se ejecuta normalmente en la apertura siguiente.", group = "6. Gestion")
+
+// 7. Grafico limpio: no se dibujan senales BUY/SELL del ST.
+mostrarCanal = input.bool(true, "Mostrar canal Donchian", group = "7. Visualizacion")
+canalSiempre = input.bool(false, "Mostrar canal tambien durante operaciones", group = "7. Visualizacion")
+mostrarST = input.bool(true, "Mostrar ST durante operaciones", group = "7. Visualizacion")
+mostrarSTPrevio = input.bool(false, "Mostrar ST antes de confirmar la operacion", group = "7. Visualizacion")
+mostrarSL = input.bool(true, "Mostrar stop Donchian activo", group = "7. Visualizacion")
+mostrarMarcas = input.bool(false, "Mostrar diagnostico de espera, cancelacion y confirmacion", group = "7. Visualizacion")
+mostrarOperaciones = input.bool(true, "Mostrar etiquetas LONG, SHORT y SALIDA", group = "7. Visualizacion")
+
+if barstate.isfirst
+    if libMin > libMax
+        runtime.error("La libertad minima no puede superar a la maxima.")
+    if usarFechas and desde >= hasta
+        runtime.error("La fecha Desde debe ser anterior a Hasta.")
+
+// 5. Calculo de las bandas sin restriccion
+tr = ta.tr(true)
+atrRMA = ta.rma(tr, periodo)
+atrSMA = ta.sma(tr, periodo)
+atrEMA = ta.ema(tr, periodo)
+atrWMA = ta.wma(tr, periodo)
+atr = switch metodoATR
+    "RMA" => atrRMA
+    "SMA" => atrSMA
+    "EMA" => atrEMA
+    => atrWMA
+
+centroSMA = ta.sma(hl2, periodo)
+centroEMA = ta.ema(hl2, periodo)
+centroWMA = ta.wma(hl2, periodo)
+centro = switch fuente
+    "HL2 original" => hl2
+    "EMA de HL2" => centroEMA
+    "WMA de HL2" => centroWMA
+    => centroSMA
+
+baseUp = centro - atr * mult
+baseDn = centro + atr * mult
+
+// 6. ER firmado: desplazamiento neto dividido por el recorrido absoluto.
+// +1 = avance alcista eficiente; -1 = avance bajista eficiente.
+recorrido = math.sum(math.abs(ta.change(close)), periodoER)
+desplazamiento = close - close[periodoER]
+erListo = not na(recorrido) and not na(desplazamiento)
+float er = not erListo ? na : recorrido == 0 ? 0.0 : math.max(-1.0, math.min(1.0, desplazamiento / recorrido))
+
+libertad(float erFavor) =>
+    float resultado = 1.0
+    if modo == "Clasico"
+        resultado := 0.0
+    else if modo == "ER progresivo" and not na(erFavor)
+        float peso = math.max(0.0, math.min(1.0, erFavor / umbralER))
+        resultado := libMin + (libMax - libMin) * peso
+    else if modo == "ER binario" and not na(erFavor)
+        resultado := erFavor >= umbralER ? libMax : libMin
+    resultado
+
+libUp = libertad(er)
+libDn = libertad(-er)
+
+// 7. Restriccion recursiva. Se adapta cada banda a su propia direccion.
+// Se conserva la condicion de reinicio de la V2 cuando el cierre anterior
+// ha cruzado la banda anterior. Durante el calentamiento ER se usa libertad 1.
+float up = baseUp
+float dn = baseDn
+upPrev = nz(up[1], baseUp)
+dnPrev = nz(dn[1], baseDn)
+upRestringida = close[1] > upPrev ? math.max(baseUp, upPrev) : baseUp
+dnRestringida = close[1] < dnPrev ? math.min(baseDn, dnPrev) : baseDn
+
+// Ramas explicitas para que Libre y Clasico no introduzcan redondeo extra.
+up := libUp == 1.0 ? baseUp : libUp == 0.0 ? upRestringida : upRestringida + libUp * (baseUp - upRestringida)
+dn := libDn == 1.0 ? baseDn : libDn == 0.0 ? dnRestringida : dnRestringida + libDn * (baseDn - dnRestringida)
+
+// 8. Misma deteccion de tendencia que V2: cierre frente a banda anterior.
+// Los indicadores y su estado siguen calculandose fuera de las fechas.
+var int tendencia = 1
+tendencia := nz(tendencia[1], 1)
+if barstate.isconfirmed
+    if tendencia == -1 and close > dnPrev
+        tendencia := 1
+    else if tendencia == 1 and close < upPrev
+        tendencia := -1
+
+// 9. Donchian: mismo canal y reglas de entrada de la V3 cuando el filtro esta apagado.
+// Las N velas de referencia excluyen la actual.
+listo = not na(baseUp) and not na(baseDn) and not na(baseUp[1]) and not na(baseDn[1])
+dentro = usarFechas and time >= desde and not na(time_close) and time_close < hasta
+permitirEntrada = not usarFechas or dentro
+finAlcanzado = usarFechas and (time >= hasta or (not na(time_close) and time_close >= hasta))
+
+tick = syminfo.mintick
+posLong = strategy.position_size > 0
+posShort = strategy.position_size < 0
+plano = strategy.position_size == 0
+ladoLong = modoOperacion == "Donchian LONG"
+
+dcUpper = ta.highest(high[1], dcPeriodo)
+dcLower = ta.lowest(low[1], dcPeriodo)
+dcMid = (dcUpper + dcLower) / 2.0
+dcReady = bar_index >= dcPeriodo and not na(dcMid) and dcUpper > dcLower
+crossDown = ta.crossunder(close, dcMid)
+crossUp = ta.crossover(close, dcMid)
+breakUp = ta.crossover(close, dcUpper)
+breakDown = ta.crossunder(close, dcLower)
+
+// 10. Pendiente: ambos extremos deben desplazarse en contra de la entrada.
+// Una compresion/expansion o un extremo plano NO cuenta como canal adverso.
+pendienteLista = bar_index >= dcPeriodo + periodoPendiente and not na(dcUpper[periodoPendiente]) and not na(dcLower[periodoPendiente])
+canalBajista = pendienteLista and dcUpper < dcUpper[periodoPendiente] and dcLower < dcLower[periodoPendiente]
+canalAlcista = pendienteLista and dcUpper > dcUpper[periodoPendiente] and dcLower > dcLower[periodoPendiente]
+canalAdverso = ladoLong ? canalBajista : canalAlcista
+maxRefuerzo = ta.highest(high[1], periodoRefuerzo)
+minRefuerzo = ta.lowest(low[1], periodoRefuerzo)
+refuerzoListo = bar_index >= periodoRefuerzo and not na(maxRefuerzo) and not na(minRefuerzo)
+reboteFuerte = refuerzoListo and (ladoLong ? close > maxRefuerzo : close < minRefuerzo)
+// El filtro se aplica a entradas por retroceso; la ruptura exterior tiene su propia confirmacion.
+filtroOK = filtroPendiente == "Desactivado" or dcModo == "Ruptura del canal" or
+     (pendienteLista and (not canalAdverso or (filtroPendiente == "Rebote reforzado" and reboteFuerte)))
+
+var int dcSetupBar = na
+var float dcSetupExtremo = na
+var bool stConfirmado = false
+var float dcStopFijo = na
+bool dcMarcaSetup = false
+bool dcMarcaEntrada = false
+bool dcMarcaConfirma = false
+bool dcMarcaFiltro = false
+bool dcMarcaCancelaCentral = false
+bool dcMarcaCancelaExtremo = false
+bool dcMarcaCaduca = false
+
+// 11. Ordenes. Sin piramidacion ni reverso automatico.
+// El filtro de fechas y las ordenes conservan la ejecucion de V3.
+if barstate.isconfirmed
+    if finAlcanzado
+        strategy.cancel_all()
+        if strategy.position_size != 0
+            strategy.close_all(comment = "Fin del backtest", immediately = true)
+        dcSetupBar := na
+        dcSetupExtremo := na
+        dcStopFijo := na
+        stConfirmado := false
+    else if plano
+        stConfirmado := false
+        dcStopFijo := na
+        if permitirEntrada and listo and dcReady
+            bool cruceSetup = ladoLong ? crossDown : crossUp
+            bool cruceContrario = ladoLong ? crossUp : crossDown
+            bool enMitad = ladoLong ? close <= dcMid : close >= dcMid
+            bool dentroCanal = close > dcLower and close < dcUpper
+            bool rebote = dcRebote == "Cierre mejora" ? (ladoLong ? close > close[1] : close < close[1]) : (ladoLong ? close > high[1] : close < low[1])
+            float extremoActual = ladoLong ? dcLower : dcUpper
+            bool lanzar = false
+            if dcModo == "Ruptura del canal"
+                dcSetupBar := na
+                dcSetupExtremo := na
+                lanzar := ladoLong ? breakUp : breakDown
+            else
+                if cruceSetup and na(dcSetupBar)
+                    dcSetupBar := bar_index
+                    dcSetupExtremo := extremoActual
+                    dcMarcaSetup := true
+                if not na(dcSetupBar)
+                    int edad = bar_index - dcSetupBar
+                    int caducidad = dcEspera + (dcModo == "Rebote confirmado" ? dcExtra : 0)
+                    bool rompeSetup = ladoLong ? close < dcSetupExtremo : close > dcSetupExtremo
+                    bool cancelaCentral = dcCancelarCentral and cruceContrario
+                    if edad > caducidad or (dcInvalidar and rompeSetup) or cancelaCentral
+                        dcMarcaCancelaCentral := cancelaCentral
+                        dcMarcaCancelaExtremo := not cancelaCentral and dcInvalidar and rompeSetup
+                        dcMarcaCaduca := not cancelaCentral and not dcMarcaCancelaExtremo
+                        dcSetupBar := na
+                        dcSetupExtremo := na
+                    else
+                        bool precioValido = dentroCanal and (not dcMitad or enMitad)
+                        bool candidatoEntrada = edad >= dcEspera and precioValido and (dcModo == "Espera fija" or rebote)
+                        lanzar := candidatoEntrada and filtroOK
+                        dcMarcaFiltro := candidatoEntrada and not filtroOK
+                        // Si el filtro rechaza, el setup sigue vivo hasta su caducidad original.
+                        if edad == caducidad and not lanzar
+                            dcMarcaCaduca := true
+                            dcSetupBar := na
+                            dcSetupExtremo := na
+            if lanzar
+                bool alineado = ladoLong ? tendencia == 1 : tendencia == -1
+                float candidato = ladoLong ? math.floor((dcLower - dcBuffer * tick) / tick) * tick : math.ceil((dcUpper + dcBuffer * tick) / tick) * tick
+                bool necesitaStop = dcUsarStop and (not alineado or dcConservarStop)
+                bool stopValido = ladoLong ? candidato > 0 and candidato < close : candidato > close
+                if not necesitaStop or stopValido
+                    stConfirmado := alineado
+                    dcStopFijo := necesitaStop ? candidato : na
+                    dcMarcaEntrada := true
+                    if ladoLong
+                        strategy.entry("Long", strategy.long, comment = "Donchian LONG")
+                        if necesitaStop
+                            strategy.exit("DC SL Long", from_entry = "Long", stop = dcStopFijo, comment_loss = "SL Donchian LONG")
+                    else
+                        strategy.entry("Short", strategy.short, comment = "Donchian SHORT")
+                        if necesitaStop
+                            strategy.exit("DC SL Short", from_entry = "Short", stop = dcStopFijo, comment_loss = "SL Donchian SHORT")
+                // Consumir setup: no repetir la entrada sin un nuevo cruce.
+                dcSetupBar := na
+                dcSetupExtremo := na
+        else
+            dcSetupBar := na
+            dcSetupExtremo := na
+    else
+        dcSetupBar := na
+        dcSetupExtremo := na
+        bool alineado = posLong ? tendencia == 1 : tendencia == -1
+        if not stConfirmado and alineado
+            stConfirmado := true
+            dcMarcaConfirma := true
+            if not dcConservarStop
+                strategy.cancel("DC SL Long")
+                strategy.cancel("DC SL Short")
+                dcStopFijo := na
+        // La confirmacion al cierre tiene prioridad sobre el nuevo limite temporal.
+        int barrasEnPosicion = strategy.opentrades > 0 ? bar_index - strategy.opentrades.entry_bar_index(0) + 1 : 0
+        bool salidaST = stConfirmado and not alineado
+        bool salidaTiempo = not stConfirmado and maxSinConfirmar > 0 and barrasEnPosicion >= maxSinConfirmar
+        if salidaST or salidaTiempo
+            strategy.cancel("DC SL Long")
+            strategy.cancel("DC SL Short")
+            dcStopFijo := na
+            if posLong
+                strategy.close("Long", comment = salidaST ? "Salida ST LONG" : "Sin confirmar LONG")
+            else
+                strategy.close("Short", comment = salidaST ? "Salida ST SHORT" : "Sin confirmar SHORT")
+
+// 12. Visualizacion. El calculo del ST sigue activo incluso si no se dibuja.
+// Busqueda: canal. Preconfirmacion: SL. Confirmacion: banda ST activa.
+verde = color.rgb(0, 200, 120)
+amarillo = color.rgb(230, 210, 45)
+verCanal = mostrarCanal and (plano or canalSiempre)
+verST = mostrarST and not plano and (stConfirmado or mostrarSTPrevio) and not finAlcanzado
+plot(verCanal ? dcUpper : na, "Donchian superior", color = color.new(color.blue, 25), style = plot.style_linebr, display = display.pane)
+plot(verCanal ? dcMid : na, "Donchian central", color = not na(dcSetupBar) ? color.orange : color.new(color.orange, 30), linewidth = 2, style = plot.style_linebr, display = display.pane)
+plot(verCanal ? dcLower : na, "Donchian inferior", color = color.new(color.blue, 25), style = plot.style_linebr, display = display.pane)
+plot(verST and tendencia == 1 ? up : na, "ST alcista en operacion", color = verde, linewidth = 2, style = plot.style_linebr, display = display.pane)
+plot(verST and tendencia == -1 ? dn : na, "ST bajista en operacion", color = amarillo, linewidth = 2, style = plot.style_linebr, display = display.pane)
+plot(mostrarSL and (not plano or dcMarcaEntrada) ? dcStopFijo : na, "SL Donchian fijo activo", color = color.fuchsia, linewidth = 2, style = plot.style_linebr, display = display.pane)
+
+// Marcas de diagnostico opcionales. No intervienen en las ordenes.
+plotshape(mostrarMarcas and dcMarcaSetup and ladoLong, "Inicio espera LONG", text = "ESPERA L", style = shape.labelup,
+     location = location.belowbar, color = color.orange, textcolor = color.black, size = size.tiny, display = display.pane)
+plotshape(mostrarMarcas and dcMarcaSetup and not ladoLong, "Inicio espera SHORT", text = "ESPERA S", style = shape.labeldown,
+     location = location.abovebar, color = color.orange, textcolor = color.black, size = size.tiny, display = display.pane)
+plotshape(mostrarMarcas and dcMarcaCancelaCentral, "Espera cancelada por cruce central", text = "CANCEL MID", style = shape.labeldown,
+     location = location.abovebar, color = color.gray, textcolor = color.white, size = size.tiny, display = display.pane)
+plotshape(mostrarMarcas and dcMarcaCancelaExtremo, "Espera cancelada por extremo", text = "CANCEL EXT", style = shape.labeldown,
+     location = location.abovebar, color = color.gray, textcolor = color.white, size = size.tiny, display = display.pane)
+plotshape(mostrarMarcas and dcMarcaCaduca, "Espera caducada", text = "CADUCA", style = shape.labeldown,
+     location = location.abovebar, color = color.gray, textcolor = color.white, size = size.tiny, display = display.pane)
+plotshape(mostrarMarcas and dcMarcaFiltro, "Entrada rechazada por pendiente", text = "FILTRO", style = shape.xcross,
+     location = location.abovebar, color = color.red, textcolor = color.red, size = size.tiny, display = display.pane)
+plotshape(mostrarMarcas and dcMarcaConfirma, "Confirmacion ST tras entrada", text = "OK ST", style = shape.diamond,
+     location = location.abovebar, color = color.aqua, textcolor = color.aqua, size = size.tiny, display = display.pane)
+
+// 13. Etiquetas de ejecuciones reales del emulador (no de senales).
+// Se consulta tanto el registro de operaciones cerradas como la posicion abierta.
+// Asi se muestra tambien una entrada que toca su SL en la misma vela de ejecucion.
+// Sin piramidacion: una unica entrada por vela. Evita duplicar entradas en cierres parciales.
+var int ultimaEntradaMarcada = na
+var int cierresMarcados = 0
+
+marcarEntrada(int barra, float precio, bool esLong) =>
+    label.new(barra, precio, esLong ? "LONG" : "SHORT", xloc = xloc.bar_index, yloc = yloc.price,
+         style = esLong ? label.style_label_up : label.style_label_down,
+         color = esLong ? color.rgb(0, 145, 90) : color.rgb(192, 52, 65), textcolor = color.white, size = size.small,
+         tooltip = "Entrada ejecutada: " + str.tostring(precio, format.mintick))
+
+if barstate.isconfirmed and mostrarOperaciones
+    if strategy.closedtrades > cierresMarcados
+        for i = cierresMarcados to strategy.closedtrades - 1
+            int barraEntrada = strategy.closedtrades.entry_bar_index(i)
+            float precioEntrada = strategy.closedtrades.entry_price(i)
+            bool esLong = strategy.closedtrades.size(i) > 0
+            if na(ultimaEntradaMarcada) or barraEntrada > ultimaEntradaMarcada
+                marcarEntrada(barraEntrada, precioEntrada, esLong)
+                ultimaEntradaMarcada := barraEntrada
+            string motivo = strategy.closedtrades.exit_comment(i)
+            bool esStop = motivo == "SL Donchian LONG" or motivo == "SL Donchian SHORT"
+            bool esST = motivo == "Salida ST LONG" or motivo == "Salida ST SHORT"
+            bool esTiempo = motivo == "Sin confirmar LONG" or motivo == "Sin confirmar SHORT"
+            bool esFin = motivo == "Fin del backtest"
+            string razon = esStop ? "SL" : esST ? "ST" : esTiempo ? "TIEMPO" : esFin ? "FIN" : "OTRA"
+            string texto = "SALIDA " + (esLong ? "L" : "S") + "\n" + razon
+            float px = strategy.closedtrades.exit_price(i)
+            float pnl = strategy.closedtrades.profit(i)
+            color colorSalida = esStop ? color.rgb(181, 48, 71) : esST ? color.rgb(43, 105, 174) : color.rgb(100, 105, 115)
+            label.new(strategy.closedtrades.exit_bar_index(i), px, texto, xloc = xloc.bar_index, yloc = yloc.price,
+                 style = esLong ? label.style_label_down : label.style_label_up, color = colorSalida, textcolor = color.white, size = size.small,
+                 tooltip = "Salida ejecutada: " + str.tostring(px, format.mintick) + "\nMotivo: " + (na(motivo) ? "No especificado por el emulador" : motivo) + "\nPnL: " + str.tostring(pnl, "#.##"))
+        cierresMarcados := strategy.closedtrades
+    if strategy.opentrades > 0
+        int barraEntrada = strategy.opentrades.entry_bar_index(0)
+        if na(ultimaEntradaMarcada) or barraEntrada > ultimaEntradaMarcada
+            marcarEntrada(barraEntrada, strategy.opentrades.entry_price(0), strategy.opentrades.size(0) > 0)
+            ultimaEntradaMarcada := barraEntrada

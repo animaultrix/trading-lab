@@ -1,0 +1,248 @@
+//@version=6
+import TradingView/ta/14 as tvta
+
+strategy("BTC - CVD estructura simple V15 (historial del nivel activo)", shorttitle="CVD BOS V15", overlay=false,
+     initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=20,
+     pyramiding=0, commission_type=strategy.commission.percent, commission_value=0.1,
+     slippage=2, margin_long=100, margin_short=100, process_orders_on_close=false)
+
+// V15 - Misma logica de entradas y BOS que V13/V14; solo cambia el dibujo.
+// Muestra el historial de cada nivel cuando estuvo activo, sin borrarlo.
+// V13 - Logica deliberadamente sencilla:
+// 1) Pivotes de 2+2 sobre las MECHAS de las velas del CVD.
+// 2) En fase bajista: cada nuevo minimo fractal INFERIOR asocia el
+//    maximo fractal de la recuperacion entre ambos minimos, si existe.
+//    Si no existe ese maximo intermedio, se conserva el MAX protegido.
+// 3) Cierre del CVD > MAX protegido: BOS alcista y se protege el
+//    minimo fractal anterior a la ruptura. Desde ahi se buscan HH.
+// 4) Fase alcista simetrica: cada HH asocia el minimo fractal intermedio;
+//    cierre por debajo del MIN protegido = BOS bajista.
+// 5) Ninguna busqueda por ventanas arbitrarias y ningun reinicio anual.
+
+ltf          = input.timeframe("5", "Intervalo inferior para delta", group="CVD")
+fractal      = input.int(2, "Fractal: velas a cada lado", minval=1, maxval=20, group="Estructura")
+showCandles  = input.bool(true, "Mostrar velas CVD", group="Visualizacion")
+showClose    = input.bool(false, "Mostrar linea de cierre", group="Visualizacion")
+showPivots   = input.bool(true, "Mostrar TODOS los fractales", group="Visualizacion")
+showPoints   = input.bool(true, "Marcar actualizaciones MAX/MIN", group="Visualizacion")
+showOnPrice  = input.bool(true, "Triangulos en grafico de BTC", group="Visualizacion")
+showTable    = input.bool(true, "Mostrar estado y niveles", group="Visualizacion")
+allowLong    = input.bool(true, "Permitir LONG", group="Backtest")
+allowShort   = input.bool(true, "Permitir SHORT", group="Backtest")
+
+// CVD continuo: diferencias de volumen de cada dia; el anclaje interno
+// del calculo no reinicia nuestro acumulado. No crea historial inexistente.
+[rawOpen, rawHigh, rawLow, rawClose] = tvta.requestVolumeDelta(ltf, "12M")
+bool hasData = not na(rawOpen) and not na(rawHigh) and not na(rawLow) and not na(rawClose)
+float dailyDelta = hasData ? rawClose - rawOpen : na
+float running = ta.cum(nz(dailyDelta, 0.0))
+float cvdO = hasData ? running - dailyDelta : na
+float cvdH = hasData ? cvdO + (rawHigh - rawOpen) : na
+float cvdL = hasData ? cvdO + (rawLow - rawOpen) : na
+float cvdC = hasData ? running : na
+
+// Los pivotes se conocen fractal velas DESPUES del extremo.
+float ph = ta.pivothigh(cvdH, fractal, fractal)
+float pl = ta.pivotlow(cvdL, fractal, fractal)
+bool gotH = barstate.isconfirmed and not na(ph)
+bool gotL = barstate.isconfirmed and not na(pl)
+int pivotAt = bar_index - fractal
+
+// Ultimos pivotes confirmados, independientemente del sentido.
+var float lastHigh = na
+var int lastHighAt = na
+var float lastLow = na
+var int lastLowAt = na
+
+// mode 0: esperando definicion inicial; -1 bajista; +1 alcista.
+var int mode = 0
+var float trendLow = na
+var int trendLowAt = na
+var float trendHigh = na
+var int trendHighAt = na
+
+// Niveles protegidos. Solo el nivel del modo actual es operativo.
+var float maxProtected = na
+var int maxAt = na
+var float minProtected = na
+var int minAt = na
+
+// Extremo de la CORRECCION entre dos LL (o dos HH) fractales.
+var float correctionHigh = na
+var int correctionHighAt = na
+var float correctionLow = na
+var int correctionLowAt = na
+
+bool bosUp = false
+bool bosDown = false
+bool updatedMax = false
+bool updatedMin = false
+bool initBull = false
+bool initBear = false
+
+if barstate.isconfirmed and hasData
+    // PRIMERO comprobamos ruptura con los niveles que YA estaban guardados.
+    // La mecha NO dispara BOS: solo el cierre del CVD.
+    bosUp := mode == -1 and not na(maxProtected) and cvdC > maxProtected
+    bosDown := mode == 1 and not na(minProtected) and cvdC < minProtected
+
+    if bosUp
+        // Ya no interesa el MAX: protegemos el ultimo minimo fractal
+        // anterior al nuevo impulso alcista, o el LL de la fase bajista.
+        float oldMax = maxProtected
+        int oldMaxAt = maxAt
+        float priorLow = not na(lastLowAt) and lastLowAt > oldMaxAt ? lastLow : trendLow
+        int priorLowAt = not na(lastLowAt) and lastLowAt > oldMaxAt ? lastLowAt : trendLowAt
+        minProtected := priorLow
+        minAt := priorLowAt
+        trendHigh := oldMax
+        trendHighAt := oldMaxAt
+        correctionLow := na
+        correctionLowAt := na
+        maxProtected := na
+        maxAt := na
+        mode := 1
+        updatedMin := not na(minProtected)
+
+    else if bosDown
+        // Simetrico: protegemos el ultimo maximo fractal anterior al
+        // nuevo impulso bajista, o el HH de la fase alcista.
+        float oldMin = minProtected
+        int oldMinAt = minAt
+        float priorHigh = not na(lastHighAt) and lastHighAt > oldMinAt ? lastHigh : trendHigh
+        int priorHighAt = not na(lastHighAt) and lastHighAt > oldMinAt ? lastHighAt : trendHighAt
+        maxProtected := priorHigh
+        maxAt := priorHighAt
+        trendLow := oldMin
+        trendLowAt := oldMinAt
+        correctionHigh := na
+        correctionHighAt := na
+        minProtected := na
+        minAt := na
+        mode := -1
+        updatedMax := not na(maxProtected)
+
+    else if mode == 0
+        // Inicio automatico solo al tener una estructura real de pivotes:
+        // H -> L -> HH para alcista; L -> H -> LL para bajista.
+        bool initialDown = gotL and not na(lastLow) and pl < lastLow and not na(lastHighAt) and lastHighAt > lastLowAt and lastHighAt < pivotAt
+        bool initialUp = gotH and not na(lastHigh) and ph > lastHigh and not na(lastLowAt) and lastLowAt > lastHighAt and lastLowAt < pivotAt
+        if initialDown and not initialUp
+            mode := -1
+            trendLow := pl
+            trendLowAt := pivotAt
+            maxProtected := lastHigh
+            maxAt := lastHighAt
+            updatedMax := true
+            initBear := true
+        else if initialUp and not initialDown
+            mode := 1
+            trendHigh := ph
+            trendHighAt := pivotAt
+            minProtected := lastLow
+            minAt := lastLowAt
+            updatedMin := true
+            initBull := true
+
+    else if mode == -1
+        // Guardar los maximos fractales de la recuperacion POSTERIOR
+        // al ultimo LL. No se actualiza el MAX protegido solo por un H.
+        if gotH and pivotAt > trendLowAt
+            if na(correctionHigh) or ph > correctionHigh
+                correctionHigh := ph
+                correctionHighAt := pivotAt
+
+        // NUEVO LL fractal: sustituir MAX protegido SOLO si hubo
+        // un maximo fractal intermedio entre el LL previo y este LL.
+        if gotL and pivotAt > trendLowAt and pl < trendLow
+            if not na(correctionHigh) and correctionHighAt > trendLowAt and correctionHighAt < pivotAt
+                maxProtected := correctionHigh
+                maxAt := correctionHighAt
+                updatedMax := true
+            trendLow := pl
+            trendLowAt := pivotAt
+            correctionHigh := na
+            correctionHighAt := na
+
+    else if mode == 1
+        // Guardar los minimos fractales de la correccion POSTERIOR
+        // al ultimo HH. No se actualiza el MIN protegido solo por un L.
+        if gotL and pivotAt > trendHighAt
+            if na(correctionLow) or pl < correctionLow
+                correctionLow := pl
+                correctionLowAt := pivotAt
+
+        // NUEVO HH fractal: sustituir MIN protegido SOLO si hubo
+        // un minimo fractal intermedio entre el HH previo y este HH.
+        if gotH and pivotAt > trendHighAt and ph > trendHigh
+            if not na(correctionLow) and correctionLowAt > trendHighAt and correctionLowAt < pivotAt
+                minProtected := correctionLow
+                minAt := correctionLowAt
+                updatedMin := true
+            trendHigh := ph
+            trendHighAt := pivotAt
+            correctionLow := na
+            correctionLowAt := na
+
+    // La memoria de fractales se actualiza AL FINAL: evita asociar
+    // como 'previo' un fractal que acaba de confirmarse en esta vela.
+    if gotH
+        lastHigh := ph
+        lastHighAt := pivotAt
+    if gotL
+        lastLow := pl
+        lastLowAt := pivotAt
+
+color candleColor = cvdC >= cvdO ? color.teal : color.red
+plotcandle(showCandles ? cvdO : na, showCandles ? cvdH : na,
+           showCandles ? cvdL : na, showCandles ? cvdC : na,
+           title="CVD OHLC", color=candleColor, wickcolor=candleColor, bordercolor=candleColor)
+plot(showClose ? cvdC : na, title="Cierre del CVD", color=color.aqua, linewidth=2)
+// VISUALIZACION V15: dos series historicas con escalones y cortes.
+// En cada vela se dibuja SOLO el nivel que estaba activo entonces:
+// MAX violeta en fase bajista y MIN naranja en fase alcista.
+// plot.style_steplinebr no une tramos separados por na (cambio de fase).
+// A diferencia de line.delete(), conserva TODOS los niveles antiguos.
+plot(mode == -1 ? maxProtected : na, title="MAX protegido (solo activo en bajista)", color=color.fuchsia, linewidth=2, style=plot.style_steplinebr)
+plot(mode == 1 ? minProtected : na, title="MIN protegido (solo activo en alcista)", color=color.orange, linewidth=2, style=plot.style_steplinebr)
+
+plotshape(showPivots and gotH ? ph : na, title="Fractales altos (se confirman 2 velas despues)",
+          location=location.absolute, style=shape.circle, color=color.blue, size=size.tiny, offset=-fractal)
+plotshape(showPivots and gotL ? pl : na, title="Fractales bajos (se confirman 2 velas despues)",
+          location=location.absolute, style=shape.circle, color=color.purple, size=size.tiny, offset=-fractal)
+plotshape(showPoints and updatedMax ? maxProtected : na, title="MAX protegido actualizado AHORA",
+          location=location.absolute, style=shape.diamond, color=color.fuchsia, size=size.small)
+plotshape(showPoints and updatedMin ? minProtected : na, title="MIN protegido actualizado AHORA",
+          location=location.absolute, style=shape.diamond, color=color.orange, size=size.small)
+plotshape(bosUp ? cvdC : na, title="BOS alcista CVD", location=location.absolute,
+          style=shape.triangleup, color=color.lime, size=size.small, text="BOS")
+plotshape(bosDown ? cvdC : na, title="BOS bajista CVD", location=location.absolute,
+          style=shape.triangledown, color=color.red, size=size.small, text="BOS")
+plotshape(showOnPrice and bosUp, title="BOS alcista en BTC", force_overlay=true,
+          location=location.belowbar, style=shape.triangleup, color=color.lime, size=size.small)
+plotshape(showOnPrice and bosDown, title="BOS bajista en BTC", force_overlay=true,
+          location=location.abovebar, style=shape.triangledown, color=color.red, size=size.small)
+
+alertcondition(bosUp, "CVD BOS alcista", "CVD ha cerrado por encima del MAX protegido en {{ticker}}")
+alertcondition(bosDown, "CVD BOS bajista", "CVD ha cerrado por debajo del MIN protegido en {{ticker}}")
+
+// Backtest sencillo: entrada en la apertura siguiente, salida al BOS contrario.
+if bosUp
+    if allowLong
+        strategy.entry("LONG", strategy.long, comment="BOS alcista CVD")
+    else if strategy.position_size < 0
+        strategy.close("SHORT")
+if bosDown
+    if allowShort
+        strategy.entry("SHORT", strategy.short, comment="BOS bajista CVD")
+    else if strategy.position_size > 0
+        strategy.close("LONG")
+
+var table diag = table.new(position.top_right, 2, 3, bgcolor=color.new(color.black, 70), border_width=1)
+if barstate.islast and showTable
+    table.cell(diag, 0, 0, "Estado", text_color=color.white)
+    table.cell(diag, 1, 0, mode == 1 ? "ALCISTA" : mode == -1 ? "BAJISTA" : "INICIANDO", text_color=color.yellow)
+    table.cell(diag, 0, 1, "MAX protegido", text_color=color.fuchsia)
+    table.cell(diag, 1, 1, mode == -1 and not na(maxProtected) ? str.tostring(maxProtected, "#.##") : "-", text_color=color.white)
+    table.cell(diag, 0, 2, "MIN protegido", text_color=color.orange)
+    table.cell(diag, 1, 2, mode == 1 and not na(minProtected) ? str.tostring(minProtected, "#.##") : "-", text_color=color.white)

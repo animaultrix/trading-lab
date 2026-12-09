@@ -1,0 +1,183 @@
+//@version=6
+import TradingView/ta/14 as tvta
+strategy("BTC - CVD Supertrend V4 Experimental", shorttitle="CVD ST V4", overlay=false,
+     initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=20,
+     pyramiding=0, commission_type=strategy.commission.percent, commission_value=0.1,
+     slippage=2, margin_long=100, margin_short=100, process_orders_on_close=false,
+     calc_on_order_fills=false, calc_on_every_tick=false, max_labels_count=500)
+
+// === CONFIGURACION ===
+ltf = input.timeframe("30", "Intervalo inferior para delta", group="CVD")
+periods = input.int(10, "Periodo ATR", minval=1, group="Supertrend")
+multiplier = input.float(3.0, "Multiplicador ATR", minval=0.1, step=0.1, group="Supertrend")
+changeATR = input.bool(true, "Usar ATR clasico (RMA)", group="Supertrend")
+restriction = input.string("Clasico", "Restriccion de bandas", options=["Clasico", "Libre"], group="Supertrend")
+centerMethod = input.string("HL2 CVD", "Centro de bandas", options=["HL2 CVD", "SMA de HL2 CVD"], group="Supertrend")
+bbLen = input.int(20, "Length", minval=2, group="Bollinger del precio")
+bbDev = input.float(3.0, "StdDev", minval=0.1, step=0.1, group="Bollinger del precio")
+mode = input.string("Ambos - reversion", "Modo de operacion", options=["Ambos - reversion", "Ambos - esperar SL/TP", "Solo LONG", "Solo SHORT"], group="Backtest")
+useSL = input.bool(true, "Ejecutar Stop Loss Bollinger", group="Backtest")
+fee = input.float(0.1, "Comision % por lado para calcular TP", minval=0, maxval=10, step=0.01, group="Backtest") / 100.0
+extra = input.float(0.0, "Beneficio neto extra % en TP", minval=0, maxval=50, step=0.01, group="Backtest") / 100.0
+showCandles = input.bool(true, "Velas CVD", group="Visualizacion")
+showST = input.bool(true, "Supertrend CVD", group="Visualizacion")
+showBB = input.bool(true, "Bandas Bollinger en precio", group="Visualizacion")
+showLevels = input.bool(true, "Niveles SL y TP en precio", group="Visualizacion")
+showGuide = input.bool(true, "Mostrar TP orientativo desde entrada", group="Visualizacion")
+showSignals = input.bool(true, "Senales CVD y precio", group="Visualizacion")
+showExits = input.bool(true, "Etiquetas de salidas reales SL/TP", group="Visualizacion")
+
+// === CVD CONTINUO Y SUPERTREND EXPERIMENTAL ===
+[rawOpen, rawHigh, rawLow, rawClose] = tvta.requestVolumeDelta(ltf, "12M")
+bool hasData = not na(rawOpen) and not na(rawHigh) and not na(rawLow) and not na(rawClose)
+float dailyDelta = hasData ? rawClose - rawOpen : na
+float running = ta.cum(nz(dailyDelta, 0.0))
+float cvdO = hasData ? running - dailyDelta : na
+float cvdH = hasData ? cvdO + (rawHigh - rawOpen) : na
+float cvdL = hasData ? cvdO + (rawLow - rawOpen) : na
+float cvdC = hasData ? running : na
+var float prevCvdClose = na
+float cvdTR = hasData ? (na(prevCvdClose) ? cvdH - cvdL : math.max(cvdH - cvdL, math.max(math.abs(cvdH - prevCvdClose), math.abs(cvdL - prevCvdClose)))) : na
+float atrClassic = ta.rma(cvdTR, periods)
+float atrSMA = ta.sma(cvdTR, periods)
+float cvdATR = changeATR ? atrClassic : atrSMA
+float cvdHL2 = (cvdH + cvdL) / 2.0
+float cvdMean = ta.sma(cvdHL2, periods)
+float src = centerMethod == "SMA de HL2 CVD" ? cvdMean : cvdHL2
+float basicUp = src - multiplier * cvdATR
+float basicDn = src + multiplier * cvdATR
+var float up = na
+var float dn = na
+var int trend = 0
+bool buySignal = false
+bool sellSignal = false
+if barstate.isconfirmed and hasData and not na(cvdATR) and not na(src)
+    float up1 = nz(up, basicUp)
+    float dn1 = nz(dn, basicDn)
+    int previousTrend = trend
+    up := restriction == "Clasico" and not na(prevCvdClose) and prevCvdClose > up1 ? math.max(basicUp, up1) : basicUp
+    dn := restriction == "Clasico" and not na(prevCvdClose) and prevCvdClose < dn1 ? math.min(basicDn, dn1) : basicDn
+    if trend == 0
+        trend := 1
+    else if trend == -1 and cvdC > dn1
+        trend := 1
+    else if trend == 1 and cvdC < up1
+        trend := -1
+    buySignal := trend == 1 and previousTrend == -1
+    sellSignal := trend == -1 and previousTrend == 1
+if barstate.isconfirmed and hasData
+    prevCvdClose := cvdC
+
+// === BOLLINGER DEL PRECIO, NO DEL CVD ===
+[bbMid, bbUpper, bbLower] = ta.bb(close, bbLen, bbDev)
+float tick = syminfo.mintick
+float candidateLong = math.floor(bbLower / tick) * tick
+float candidateShort = math.ceil(bbUpper / tick) * tick
+bool reverseMode = mode == "Ambos - reversion"
+bool allowLong = mode != "Solo SHORT"
+bool allowShort = mode != "Solo LONG"
+
+// TP desde el precio realmente ejecutado (incluye slippage de entrada).
+// El redondeo se realiza a favor de la cobertura de comisiones.
+f_target(int side, float entry) =>
+    float raw = side == 1 ? entry * (1 + fee + extra) / (1 - fee) : entry * (1 - fee - extra) / (1 + fee)
+    side == 1 ? math.ceil(raw / tick) * tick : math.floor(raw / tick) * tick
+
+var float longSL = na
+var float shortSL = na
+var bool rescueLong = false
+var bool rescueShort = false
+bool posLong = strategy.position_size > 0
+bool posShort = strategy.position_size < 0
+float longTP = posLong ? f_target(1, strategy.position_avg_price) : na
+float shortTP = posShort ? f_target(-1, strategy.position_avg_price) : na
+
+// En modos de rescate, la primera senal contraria activa el TP.
+// Una vez activado, permanece hasta la salida. No hay hedge ni piramidacion.
+bool armLong = not reverseMode and posLong and sellSignal and not rescueLong
+bool armShort = not reverseMode and posShort and buySignal and not rescueShort
+if armLong
+    rescueLong := true
+if armShort
+    rescueShort := true
+
+// En modo reversion, la senal contraria cierra/revierte en la apertura siguiente.
+// En los otros modos, solo se permite una entrada nueva si estamos planos.
+bool validLong = not na(candidateLong) and candidateLong > 0 and candidateLong < close
+bool validShort = not na(candidateShort) and candidateShort > close
+bool enterLong = buySignal and allowLong and (not posLong and (reverseMode or not posShort)) and (not useSL or validLong)
+bool enterShort = sellSignal and allowShort and (not posShort and (reverseMode or not posLong)) and (not useSL or validShort)
+
+// Actualizar las ordenes de salida de la posicion existente.
+// En una reversion, cancelar la salida anterior para evitar que compita
+// con la orden de mercado contraria en la apertura siguiente.
+if posLong
+    if enterShort
+        strategy.cancel("Salida LONG")
+    else if useSL or rescueLong
+        strategy.exit("Salida LONG", from_entry="LONG", stop=useSL ? longSL : na,
+             limit=rescueLong ? longTP : na, comment_loss="SL LONG", comment_profit="TP LONG")
+if posShort
+    if enterLong
+        strategy.cancel("Salida SHORT")
+    else if useSL or rescueShort
+        strategy.exit("Salida SHORT", from_entry="SHORT", stop=useSL ? shortSL : na,
+             limit=rescueShort ? shortTP : na, comment_loss="SL SHORT", comment_profit="TP SHORT")
+
+// SL fijado en la vela de senal; se envia junto a la entrada,
+// para que pueda ejecutarse incluso durante la vela de apertura.
+if enterLong
+    longSL := validLong ? candidateLong : na
+    rescueLong := false
+    strategy.entry("LONG", strategy.long, comment="CVD LONG")
+    if useSL
+        strategy.exit("Salida LONG", from_entry="LONG", stop=longSL, comment_loss="SL LONG")
+if enterShort
+    shortSL := validShort ? candidateShort : na
+    rescueShort := false
+    strategy.entry("SHORT", strategy.short, comment="CVD SHORT")
+    if useSL
+        strategy.exit("Salida SHORT", from_entry="SHORT", stop=shortSL, comment_loss="SL SHORT")
+
+// === PANEL CVD ===
+color candleColor = cvdC >= cvdO ? color.teal : color.red
+plotcandle(showCandles ? cvdO : na, showCandles ? cvdH : na, showCandles ? cvdL : na, showCandles ? cvdC : na,
+     title="CVD OHLC", color=candleColor, wickcolor=candleColor, bordercolor=candleColor)
+plot(showST and hasData and trend == 1 ? up : na, "ST alcista", color=color.lime, linewidth=2, style=plot.style_linebr)
+plot(showST and hasData and trend == -1 ? dn : na, "ST bajista", color=color.red, linewidth=2, style=plot.style_linebr)
+plotshape(showSignals and buySignal ? cvdL : na, title="Senal LONG CVD", location=location.absolute, style=shape.triangleup, color=color.lime, size=size.small)
+plotshape(showSignals and sellSignal ? cvdH : na, title="Senal SHORT CVD", location=location.absolute, style=shape.triangledown, color=color.red, size=size.small)
+
+// === GRAFICO DE PRECIO ===
+plot(showBB ? bbUpper : na, "BB superior", color=color.new(color.blue, 55), force_overlay=true)
+plot(showBB ? bbLower : na, "BB inferior", color=color.new(color.blue, 55), force_overlay=true)
+plotshape(showSignals and buySignal, title="Senal LONG", text="L", location=location.belowbar, style=shape.triangleup, color=color.lime, size=size.tiny, force_overlay=true)
+plotshape(showSignals and sellSignal, title="Senal SHORT", text="S", location=location.abovebar, style=shape.triangledown, color=color.red, size=size.tiny, force_overlay=true)
+
+// SL: rojo para LONG, naranja para SHORT. Punto en la vela de senal.
+plot(showLevels and (posLong or enterLong) ? longSL : na, "SL LONG", color=color.red, linewidth=2, style=plot.style_linebr, force_overlay=true, display=display.none)
+plot(showLevels and (posShort or enterShort) ? shortSL : na, "SL SHORT", color=color.orange, linewidth=2, style=plot.style_linebr, force_overlay=true, display=display.none)
+plotshape(showLevels and enterLong ? longSL : na, title="Punto SL LONG", text="SL L", location=location.absolute, style=shape.circle, color=color.red, textcolor=color.red, size=size.tiny, force_overlay=true, display=display.none)
+plotshape(showLevels and enterShort ? shortSL : na, title="Punto SL SHORT", text="SL S", location=location.absolute, style=shape.circle, color=color.orange, textcolor=color.orange, size=size.tiny, force_overlay=true, display=display.none)
+
+// TP orientativo: puntos semitransparentes. TP activo: linea intensa.
+plot(showLevels and showGuide and posLong and not rescueLong ? longTP : na, "TP LONG orientativo", color=color.new(color.lime, 45), linewidth=2, style=plot.style_circles, force_overlay=true, display=display.none)
+plot(showLevels and showGuide and posShort and not rescueShort ? shortTP : na, "TP SHORT orientativo", color=color.new(color.aqua, 45), linewidth=2, style=plot.style_circles, force_overlay=true, display=display.none)
+plot(showLevels and posLong and rescueLong ? longTP : na, "TP LONG activo", color=color.lime, linewidth=2, style=plot.style_linebr, force_overlay=true, display=display.none)
+plot(showLevels and posShort and rescueShort ? shortTP : na, "TP SHORT activo", color=color.aqua, linewidth=2, style=plot.style_linebr, force_overlay=true, display=display.none)
+plotshape(showLevels and (armLong or (reverseMode and posLong and sellSignal)) ? longTP : na, title="Punto TP LONG", text="TP L", location=location.absolute, style=shape.diamond, color=color.lime, textcolor=color.lime, size=size.small, force_overlay=true, display=display.none)
+plotshape(showLevels and (armShort or (reverseMode and posShort and buySignal)) ? shortTP : na, title="Punto TP SHORT", text="TP S", location=location.absolute, style=shape.diamond, color=color.aqua, textcolor=color.aqua, size=size.small, force_overlay=true, display=display.none)
+
+// Etiquetas al precio de ejecucion real, no al nivel teorico.
+int previousClosed = nz(strategy.closedtrades[1], 0)
+if showExits and strategy.closedtrades > previousClosed
+    for i = previousClosed to strategy.closedtrades - 1
+        string reason = strategy.closedtrades.exit_comment(i)
+        bool isSL = reason == "SL LONG" or reason == "SL SHORT"
+        bool isTP = reason == "TP LONG" or reason == "TP SHORT"
+        if isSL or isTP
+            float px = strategy.closedtrades.exit_price(i)
+            int exitBar = strategy.closedtrades.exit_bar_index(i)
+            color c = reason == "SL LONG" ? color.red : reason == "SL SHORT" ? color.orange : reason == "TP LONG" ? color.lime : color.aqua
+            label.new(exitBar, px, reason + "\n" + str.tostring(px, format.mintick), yloc=yloc.price,
+                 style=label.style_label_left, color=c, textcolor=color.black, size=size.tiny, force_overlay=true)

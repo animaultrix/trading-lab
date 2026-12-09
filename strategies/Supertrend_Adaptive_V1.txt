@@ -1,0 +1,181 @@
+//@version=6
+strategy("Supertrend Adaptive V1 - ER direccional", overlay = true,
+     initial_capital = 10000,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 70,
+     pyramiding = 0,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.05,
+     slippage = 1,
+     process_orders_on_close = false,
+     calc_on_every_tick = false)
+
+// 1. Configuracion de las bandas (referencia V2)
+periodo = input.int(5, "Periodo ATR", minval = 1, group = "1. Bandas")
+mult = input.float(1.9, "Multiplicador ATR", minval = 0.1, step = 0.1, group = "1. Bandas")
+fuente = input.string("Media del precio (SMA)", "Centro de las bandas",
+     options = ["Media del precio (SMA)", "HL2 original", "EMA de HL2", "WMA de HL2"], group = "1. Bandas")
+metodoATR = input.string("RMA", "Metodo ATR", options = ["RMA", "SMA", "EMA", "WMA"], group = "1. Bandas")
+
+// 2. Adaptacion: unicamente ER direccional en esta primera version.
+modo = input.string("ER progresivo", "Modo de restriccion",
+     options = ["Libre (V2)", "Clasico", "ER progresivo", "ER binario"], group = "2. Adaptacion ER")
+periodoER = input.int(10, "Periodo ER", minval = 1, group = "2. Adaptacion ER")
+umbralER = input.float(0.60, "ER favorable para libertad maxima", minval = 0.01, maxval = 1.0, step = 0.05, group = "2. Adaptacion ER")
+libMin = input.float(0.0, "Libertad minima", minval = 0.0, maxval = 1.0, step = 0.05, group = "2. Adaptacion ER")
+libMax = input.float(1.0, "Libertad maxima", minval = 0.0, maxval = 1.0, step = 0.05, group = "2. Adaptacion ER")
+
+// 3. Backtest. Las fechas son instantes; el fin es EXCLUSIVO para entradas.
+// Ejemplo BTC diario UTC: fin 2024-01-01 00:00 para incluir 2023 completo.
+usarFechas = input.bool(false, "Limitar backtest por fechas", group = "3. Fechas del backtest")
+desde = input.time(timestamp("01 Jan 2017 00:00 +0000"), "Desde (incluido)", group = "3. Fechas del backtest")
+hasta = input.time(timestamp("01 Jan 2099 00:00 +0000"), "Hasta (exclusivo)", group = "3. Fechas del backtest")
+entradaInicial = input.bool(false, "Entrar en la tendencia vigente al comenzar", group = "3. Fechas del backtest")
+
+// 4. Visualizacion
+mostrarLibre = input.bool(false, "Comparar banda libre (misma direccion)", group = "4. Visualizacion")
+mostrarSenales = input.bool(true, "Mostrar senales de entrada", group = "4. Visualizacion")
+mostrarRelleno = input.bool(true, "Mostrar relleno", group = "4. Visualizacion")
+mostrarEstado = input.bool(false, "Colorear banda segun libertad", group = "4. Visualizacion")
+mostrarTabla = input.bool(true, "Mostrar tabla ER", group = "4. Visualizacion")
+
+if barstate.isfirst
+    if libMin > libMax
+        runtime.error("La libertad minima no puede superar a la maxima.")
+    if usarFechas and desde >= hasta
+        runtime.error("La fecha Desde debe ser anterior a Hasta.")
+
+// 5. Calculo de las bandas sin restriccion
+tr = ta.tr(true)
+atrRMA = ta.rma(tr, periodo)
+atrSMA = ta.sma(tr, periodo)
+atrEMA = ta.ema(tr, periodo)
+atrWMA = ta.wma(tr, periodo)
+atr = switch metodoATR
+    "RMA" => atrRMA
+    "SMA" => atrSMA
+    "EMA" => atrEMA
+    => atrWMA
+
+centroSMA = ta.sma(hl2, periodo)
+centroEMA = ta.ema(hl2, periodo)
+centroWMA = ta.wma(hl2, periodo)
+centro = switch fuente
+    "HL2 original" => hl2
+    "EMA de HL2" => centroEMA
+    "WMA de HL2" => centroWMA
+    => centroSMA
+
+baseUp = centro - atr * mult
+baseDn = centro + atr * mult
+
+// 6. ER firmado: desplazamiento neto dividido por el recorrido absoluto.
+// +1 = avance alcista eficiente; -1 = avance bajista eficiente.
+recorrido = math.sum(math.abs(ta.change(close)), periodoER)
+desplazamiento = close - close[periodoER]
+erListo = not na(recorrido) and not na(desplazamiento)
+float er = not erListo ? na : recorrido == 0 ? 0.0 : math.max(-1.0, math.min(1.0, desplazamiento / recorrido))
+
+libertad(float erFavor) =>
+    float resultado = 1.0
+    if modo == "Clasico"
+        resultado := 0.0
+    else if modo == "ER progresivo" and not na(erFavor)
+        float peso = math.max(0.0, math.min(1.0, erFavor / umbralER))
+        resultado := libMin + (libMax - libMin) * peso
+    else if modo == "ER binario" and not na(erFavor)
+        resultado := erFavor >= umbralER ? libMax : libMin
+    resultado
+
+libUp = libertad(er)
+libDn = libertad(-er)
+
+// 7. Restriccion recursiva. Se adapta cada banda a su propia direccion.
+// Se conserva la condicion de reinicio de la V2 cuando el cierre anterior
+// ha cruzado la banda anterior. Durante el calentamiento ER se usa libertad 1.
+float up = baseUp
+float dn = baseDn
+upPrev = nz(up[1], baseUp)
+dnPrev = nz(dn[1], baseDn)
+upRestringida = close[1] > upPrev ? math.max(baseUp, upPrev) : baseUp
+dnRestringida = close[1] < dnPrev ? math.min(baseDn, dnPrev) : baseDn
+
+// Ramas explicitas para que Libre y Clasico no introduzcan redondeo extra.
+up := libUp == 1.0 ? baseUp : libUp == 0.0 ? upRestringida : upRestringida + libUp * (baseUp - upRestringida)
+dn := libDn == 1.0 ? baseDn : libDn == 0.0 ? dnRestringida : dnRestringida + libDn * (baseDn - dnRestringida)
+
+// 8. Misma deteccion de tendencia que V2: cierre frente a banda anterior.
+// Los indicadores y su estado siguen calculandose fuera de las fechas.
+var int tendencia = 1
+tendencia := nz(tendencia[1], 1)
+if barstate.isconfirmed
+    if tendencia == -1 and close > dnPrev
+        tendencia := 1
+    else if tendencia == 1 and close < upPrev
+        tendencia := -1
+
+buySignal = tendencia == 1 and tendencia[1] == -1
+sellSignal = tendencia == -1 and tendencia[1] == 1
+
+// 9. Ordenes. Entradas normales en apertura de la siguiente vela.
+// No se emiten entradas al cierre que alcanza el fin del intervalo.
+// La liquidacion por fecha es una excepcion: al cierre de la primera vela
+// que alcanza o supera el fin, si hay una posicion. No usa datos futuros.
+listo = not na(baseUp) and not na(baseDn) and not na(baseUp[1]) and not na(baseDn[1])
+dentro = usarFechas and time >= desde and not na(time_close) and time_close < hasta
+inicioVentana = dentro and listo and not (dentro[1] and listo[1])
+permitirEntrada = not usarFechas or dentro
+entrarLong = permitirEntrada and (buySignal or (usarFechas and entradaInicial and inicioVentana and tendencia == 1))
+entrarShort = permitirEntrada and (sellSignal or (usarFechas and entradaInicial and inicioVentana and tendencia == -1))
+finAlcanzado = usarFechas and (time >= hasta or (not na(time_close) and time_close >= hasta))
+
+if barstate.isconfirmed
+    if finAlcanzado
+        strategy.cancel_all()
+        if strategy.position_size != 0
+            strategy.close_all(comment = "Fin del backtest", immediately = true)
+    else if entrarLong
+        strategy.entry("Long", strategy.long)
+    else if entrarShort
+        strategy.entry("Short", strategy.short)
+
+// 10. Grafico. Por defecto verde = Long, amarillo = Short.
+verde = color.rgb(0, 200, 120)
+amarillo = color.rgb(230, 210, 45)
+libActiva = tendencia == 1 ? libUp : libDn
+colorEstado = color.from_gradient(libActiva, 0.0, 1.0, color.red, color.aqua)
+colorUp = mostrarEstado ? colorEstado : verde
+colorDn = mostrarEstado ? colorEstado : amarillo
+pUp = plot(tendencia == 1 ? up : na, "Banda alcista", color = colorUp, linewidth = 2, style = plot.style_linebr)
+pDn = plot(tendencia == -1 ? dn : na, "Banda bajista", color = colorDn, linewidth = 2, style = plot.style_linebr)
+pPrecio = plot(ohlc4, "Referencia OHLC4", display = display.none)
+fill(pPrecio, pUp, color = mostrarRelleno ? color.new(verde, 88) : na, fillgaps = false)
+fill(pPrecio, pDn, color = mostrarRelleno ? color.new(amarillo, 88) : na, fillgaps = false)
+plot(mostrarLibre and tendencia == 1 ? baseUp : na, "Libre alcista", color = color.white, style = plot.style_linebr)
+plot(mostrarLibre and tendencia == -1 ? baseDn : na, "Libre bajista", color = color.white, style = plot.style_linebr)
+plotshape(mostrarSenales and entrarLong ? up : na, "BUY", style = shape.labelup, location = location.absolute, color = color.green, text = "BUY", textcolor = color.white, size = size.tiny)
+plotshape(mostrarSenales and entrarShort ? dn : na, "SELL", style = shape.labeldown, location = location.absolute, color = color.red, text = "SELL", textcolor = color.white, size = size.tiny)
+
+// 11. Diagnostico: datos de cualquier vela en la ventana de datos.
+plot(er, "ER direccional (-1 a 1)", display = display.data_window)
+plot(libUp * 100, "Libertad banda alcista (%)", display = display.data_window)
+plot(libDn * 100, "Libertad banda bajista (%)", display = display.data_window)
+plot(libActiva * 100, "Libertad banda activa (%)", display = display.data_window)
+plot(atr, "ATR", display = display.data_window)
+plot(baseUp, "Base inferior libre", display = display.data_window)
+plot(baseDn, "Base superior libre", display = display.data_window)
+
+var table panel = table.new(position.top_right, 2, 4, border_width = 1)
+if barstate.islast
+    if mostrarTabla
+        fondo = color.rgb(32, 38, 48)
+        table.cell(panel, 0, 0, "Modo", text_color = color.white, bgcolor = fondo)
+        table.cell(panel, 1, 0, modo, text_color = color.white, bgcolor = fondo)
+        table.cell(panel, 0, 1, "ER direccional", text_color = color.white, bgcolor = fondo)
+        table.cell(panel, 1, 1, erListo ? str.tostring(er, "0.00") : "Calentando", text_color = color.white, bgcolor = fondo)
+        table.cell(panel, 0, 2, "Libertad activa", text_color = color.white, bgcolor = fondo)
+        table.cell(panel, 1, 2, str.tostring(libActiva * 100, "0.0") + "%", text_color = color.white, bgcolor = fondo)
+        table.cell(panel, 0, 3, "Tendencia", text_color = color.white, bgcolor = fondo)
+        table.cell(panel, 1, 3, tendencia == 1 ? "LONG" : "SHORT", text_color = tendencia == 1 ? verde : amarillo, bgcolor = fondo)
+    else
+        table.clear(panel, 0, 0, 1, 3)

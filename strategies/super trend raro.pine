@@ -1,0 +1,227 @@
+//@version=6
+strategy("Supertrend Gold Experimental V2",
+     overlay = true,
+     initial_capital = 10000,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 70,
+     pyramiding = 0,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.05,
+     slippage = 1,
+     process_orders_on_close = false,
+     calc_on_every_tick = false)
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// CONFIGURACIÓN
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+periodo = input.int(5, "Period", minval = 1)
+
+multiplicador = input.float(2.2, "Multiplier",
+     minval = 0, step = 0.1)
+
+metodo = input.string("Maximos y minimos", "Metodo de calculo",
+     options = ["Maximos y minimos",
+                "Extremos del cierre",
+                "Extremos HL2",
+                "Media del precio",
+                "HL2 original"])
+
+metodoATR = input.string("RMA", "Metodo ATR",
+     options = ["RMA", "SMA", "EMA", "WMA"])
+
+restriccion = input.string("Libre", "Restriccion de bandas",
+     options = ["Libre", "Original", "Memoria limitada"])
+
+memoria = input.int(3, "Memoria", minval = 1)
+
+nivelSenal = input.string("Vela anterior", "Nivel para cambio de tendencia",
+     options = ["Vela anterior", "Vela actual"])
+
+mostrarSenales = input.bool(true, "Mostrar señales")
+mostrarRelleno = input.bool(true, "Mostrar relleno")
+mostrarOriginal = input.bool(false, "Comparar Supertrend original")
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// CÁLCULO ATR
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+tr = ta.tr(true)
+
+atrRMA = ta.rma(tr, periodo)
+atrSMA = ta.sma(tr, periodo)
+atrEMA = ta.ema(tr, periodo)
+atrWMA = ta.wma(tr, periodo)
+
+atr = switch metodoATR
+    "RMA" => atrRMA
+    "SMA" => atrSMA
+    "EMA" => atrEMA
+    "WMA" => atrWMA
+
+distancia = atr * multiplicador
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// FUENTES DE PRECIO
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+maxHigh = ta.highest(high, periodo)
+minLow = ta.lowest(low, periodo)
+
+maxClose = ta.highest(close, periodo)
+minClose = ta.lowest(close, periodo)
+
+maxHL2 = ta.highest(hl2, periodo)
+minHL2 = ta.lowest(hl2, periodo)
+
+mediaPrecio = ta.sma(hl2, periodo)
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// BANDAS BASE
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+baseUp = switch metodo
+    "Maximos y minimos" => maxHigh - distancia
+    "Extremos del cierre" => maxClose - distancia
+    "Extremos HL2" => maxHL2 - distancia
+    "Media del precio" => mediaPrecio - distancia
+    "HL2 original" => hl2 - distancia
+
+baseDn = switch metodo
+    "Maximos y minimos" => minLow + distancia
+    "Extremos del cierre" => minClose + distancia
+    "Extremos HL2" => minHL2 + distancia
+    "Media del precio" => mediaPrecio + distancia
+    "HL2 original" => hl2 + distancia
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// COMPORTAMIENTO DE LAS BANDAS
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+float up = baseUp
+float dn = baseDn
+
+upPrev = nz(up[1], baseUp)
+dnPrev = nz(dn[1], baseDn)
+
+maxMemoria = ta.highest(baseUp, memoria)
+minMemoria = ta.lowest(baseDn, memoria)
+
+switch restriccion
+    "Libre" =>
+        up := baseUp
+        dn := baseDn
+
+    "Original" =>
+        up := close[1] > upPrev ?
+             math.max(baseUp, upPrev) : baseUp
+
+        dn := close[1] < dnPrev ?
+             math.min(baseDn, dnPrev) : baseDn
+
+    "Memoria limitada" =>
+        up := close[1] > upPrev ?
+             math.min(math.max(baseUp, upPrev), maxMemoria) :
+             baseUp
+
+        dn := close[1] < dnPrev ?
+             math.max(math.min(baseDn, dnPrev), minMemoria) :
+             baseDn
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// DETECCIÓN DE TENDENCIA
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+nivelLong = nivelSenal == "Vela anterior" ? dnPrev : dn
+nivelShort = nivelSenal == "Vela anterior" ? upPrev : up
+
+var int tendencia = 1
+
+tendencia := nz(tendencia[1], 1)
+
+if barstate.isconfirmed
+    if tendencia == -1 and close > nivelLong
+        tendencia := 1
+    else if tendencia == 1 and close < nivelShort
+        tendencia := -1
+
+buySignal = tendencia == 1 and tendencia[1] == -1
+sellSignal = tendencia == -1 and tendencia[1] == 1
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// OPERACIONES
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+if buySignal and barstate.isconfirmed
+    strategy.entry("Long", strategy.long)
+
+if sellSignal and barstate.isconfirmed
+    strategy.entry("Short", strategy.short)
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// VISUALIZACIÓN
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+verde = color.rgb(0, 200, 120)
+amarillo = color.rgb(230, 210, 45)
+
+upPlot = plot(tendencia == 1 ? up : na,
+     "Tendencia alcista",
+     color = verde,
+     linewidth = 2,
+     style = plot.style_linebr)
+
+dnPlot = plot(tendencia == -1 ? dn : na,
+     "Tendencia bajista",
+     color = amarillo,
+     linewidth = 2,
+     style = plot.style_linebr)
+
+precioPlot = plot(ohlc4, display = display.none)
+
+fill(precioPlot, upPlot,
+     color = mostrarRelleno ? color.new(verde, 88) : na,
+     fillgaps = false)
+
+fill(precioPlot, dnPlot,
+     color = mostrarRelleno ? color.new(amarillo, 88) : na,
+     fillgaps = false)
+
+plotshape(mostrarSenales and buySignal ? up : na,
+     title = "BUY",
+     text = "BUY",
+     location = location.absolute,
+     style = shape.labelup,
+     color = color.green,
+     textcolor = color.white,
+     size = size.small)
+
+plotshape(mostrarSenales and sellSignal ? dn : na,
+     title = "SELL",
+     text = "SELL",
+     location = location.absolute,
+     style = shape.labeldown,
+     color = color.red,
+     textcolor = color.white,
+     size = size.small)
+
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// COMPARACIÓN CON SUPERTREND ORIGINAL
+//━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[stOriginal, direccionOriginal] = ta.supertrend(
+     multiplicador, periodo)
+
+plot(mostrarOriginal and direccionOriginal < 0 ?
+     stOriginal : na,
+     "Original alcista",
+     color = color.white,
+     linewidth = 1,
+     style = plot.style_linebr)
+
+plot(mostrarOriginal and direccionOriginal > 0 ?
+     stOriginal : na,
+     "Original bajista",
+     color = color.white,
+     linewidth = 1,
+     style = plot.style_linebr)

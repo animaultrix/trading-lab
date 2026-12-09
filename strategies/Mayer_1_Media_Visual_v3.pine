@@ -1,0 +1,173 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0
+// https://mozilla.org/MPL/2.0/
+// Trend Following Moving Averages: original indicator © LonesomeTheBlue.
+// Adaptación de Mayer 4P: una media, una posición long o short, sin datos externos.
+//@version=6
+strategy("Mayer — una media visual v3", shorttitle="Mayer 1MA v3", overlay=false, initial_capital=10000, pyramiding=1, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.percent, commission_value=0.15, slippage=1, margin_long=100, margin_short=100, calc_on_every_tick=false, calc_on_order_fills=false, process_orders_on_close=false, backtest_fill_limits_assumption=1)
+
+// Indicador: mismos valores de la versión 4P, salvo la longitud única.
+int mayerLen = input.int(200, "SMA del Mayer (velas del gráfico)", minval=2, group="Mayer")
+int maLen = input.int(40, "Período EMA sobre Mayer", minval=2, group="Mayer")
+string trendMode = input.string("Pendiente simple", "Método de color", options=["Original", "Pendiente simple"], group="Tendencia")
+int trendLen = input.int(20, "Velas para comprobar tendencia", minval=1, group="Tendencia", tooltip="Original: rango máximo/mínimo de la media evaluada. Pendiente simple: comparación con el valor de hace N velas.")
+float channelPct = input.float(1.0, "Canal de tendencia (%)", minval=0.1, step=0.1, group="Tendencia")
+int channelLen = input.int(280, "Ventana del rango Mayer", minval=5, group="Tendencia")
+bool useReg = input.bool(true, "Usar regresión lineal", group="Tendencia")
+int regLen = input.int(10, "Período de regresión", minval=2, group="Tendencia")
+
+// Una posición a la vez. Sin stop loss.
+string direction = input.string("Solo long", "Dirección", options=["Solo long", "Solo short", "Ambos"], group="Operativa")
+float allocation = input.float(100, "Capital objetivo (%)", minval=1, maxval=100, group="Operativa")
+float reservePct = input.float(1, "Reserva de caja (%)", minval=0.1, maxval=50, step=0.1, group="Operativa")
+bool profitOnly = input.bool(false, "Cerrar solo con beneficio neto", group="Operativa")
+float minProfit = input.float(0, "Beneficio neto mínimo (%)", minval=0, step=0.1, group="Operativa")
+float feePct = input.float(0.15, "Comisión por ejecución (%)", minval=0, maxval=10, step=0.01, group="Operativa", tooltip="Debe coincidir con Propiedades. Se usa para dimensionar compras y calcular el mínimo de venta.")
+int startDate = input.time(timestamp("01 Jan 2023 00:00 +0000"), "Desde (UTC)", group="Backtest")
+int endDate = input.time(timestamp("01 Jan 2099 00:00 +0000"), "Hasta (UTC, exclusivo)", group="Backtest")
+bool showMayer = input.bool(true, "Mostrar Mayer sin suavizar", group="Visual")
+bool showBounds = input.bool(false, "Mostrar umbrales del color original", group="Visual")
+bool showExtremes = input.bool(false, "Mostrar máximo y mínimo de la serie", group="Visual")
+bool showChannelFill = input.bool(false, "Sombrear distancia del canal", group="Visual")
+bool showRange = input.bool(false, "Mostrar rango histórico del Mayer", group="Visual")
+
+if not chart.is_standard
+    runtime.error("Usa un gráfico de velas estándar.")
+if endDate <= startDate
+    runtime.error("La fecha final debe ser posterior a la inicial.")
+
+float basis = ta.sma(close, mayerLen)
+float mayer = basis > 0 ? close / basis : na
+float ma = ta.ema(mayer, maLen)
+float lr = ta.linreg(ma, regLen, 0)
+// Se dibuja exactamente la serie que decide el color, no otra media.
+float evaluated = useReg ? lr : ma
+float channel = (ta.highest(mayer, channelLen) - ta.lowest(mayer, channelLen)) * channelPct / 100.0
+float hh = ta.highest(evaluated, trendLen)
+float ll = ta.lowest(evaluated, trendLen)
+float amplitude = hh - ll
+float greenThreshold = ll + channel
+float redThreshold = hh - channel
+bool originalReady = not na(mayer[channelLen - 1]) and not na(channel) and not na(evaluated[trendLen - 1]) and not na(amplitude)
+bool slopeReady = not na(evaluated[trendLen])
+float score = na
+if trendMode == "Original" and originalReady
+    // Conserva literalmente la prioridad alcista de la versión 4P.
+    score := channel <= 0 or amplitude <= channel ? 0.0 : (evaluated > greenThreshold ? 1 : evaluated < redThreshold ? -1 : 0) * amplitude / channel
+else if trendMode == "Pendiente simple" and slopeReady
+    score := evaluated > evaluated[trendLen] ? 1.0 : evaluated < evaluated[trendLen] ? -1.0 : 0.0
+bool green = not na(score) and score >= 1
+bool red = not na(score) and score <= -1
+bool active = not na(score) and time >= startDate and time_close < endDate
+
+float fee = feePct / 100.0
+float pv = syminfo.pointvalue
+float equityQuote = strategy.convert_to_symbol(strategy.equity)
+float exposureValue = math.abs(strategy.position_size) * close * pv
+bool inLong = strategy.position_size > 0
+bool inShort = strategy.position_size < 0
+bool inPosition = inLong or inShort
+bool allowLong = direction != "Solo short"
+bool allowShort = direction != "Solo long"
+bool exitSignal = inLong ? red : inShort ? green : false
+float cash = equityQuote - exposureValue
+float available = math.max(0, cash - equityQuote * reservePct / 100.0)
+float budget = math.min(available, math.max(0, equityQuote * math.min(allocation, 100 - reservePct) / 100.0))
+float stepQty = syminfo.mincontract
+float unitCost = (close + syminfo.mintick) * pv * (1 + fee)
+float minExit = na
+if inPosition and strategy.opentrades > 0
+    float units = math.abs(strategy.opentrades.size(0))
+    float entryFee = strategy.convert_to_symbol(strategy.opentrades.commission(0))
+    float notional = strategy.opentrades.entry_price(0) * units * pv
+    float target = (notional + entryFee) * minProfit / 100.0
+    if inLong
+        float floorRaw = (notional + entryFee + target) / (units * pv * (1 - fee))
+        minExit := math.ceil(floorRaw / syminfo.mintick) * syminfo.mintick + syminfo.mintick
+    else
+        float ceilingRaw = (notional - entryFee - target) / (units * pv * (1 + fee))
+        minExit := math.floor(ceilingRaw / syminfo.mintick) * syminfo.mintick - syminfo.mintick
+
+var bool exitPending = false
+if barstate.isconfirmed
+    if inPosition
+        if active and exitSignal
+            if profitOnly
+                if not exitPending and not na(minExit) and minExit > 0
+                    strategy.exit("V", from_entry=inLong ? "L" : "S", limit=minExit, qty_percent=100, comment="SALIR")
+                    exitPending := true
+            else
+                strategy.close(inLong ? "L" : "S", comment="SALIR")
+        else if exitPending
+            strategy.cancel("V")
+            exitPending := false
+    else
+        if exitPending
+            strategy.cancel("V")
+            exitPending := false
+        if active and unitCost > 0 and stepQty > 0
+            float qty = math.floor(budget / unitCost / stepQty) * stepQty
+            if qty >= stepQty
+                if green and allowLong
+                    strategy.entry("L", strategy.long, qty=qty, comment="LONG")
+                else if red and allowShort
+                    strategy.entry("S", strategy.short, qty=qty, comment="SHORT")
+
+// Las flechas de TradingView representan ejecuciones, no meros cambios de color.
+color trendColor = green ? color.lime : red ? color.red : color.gray
+plot(showMayer ? mayer : na, "Mayer", color=color.new(color.gray, 70))
+hline(1, "Mayer = 1", color=color.new(color.gray, 65))
+plot(evaluated, "Media evaluada (EMA o regresión)", color=trendColor, linewidth=3)
+// Visualización exclusivamente: no modifica las órdenes ni la puntuación.
+bool drawOriginal = originalReady
+pHigh = plot(drawOriginal and showExtremes ? hh : na, "Máximo serie (N velas)", color=color.new(color.gray, 15), style=plot.style_stepline)
+pLow = plot(drawOriginal and showExtremes ? ll : na, "Mínimo serie (N velas)", color=color.new(color.gray, 15), style=plot.style_stepline)
+pGreen = plot(drawOriginal and showBounds ? greenThreshold : na, "Umbral verde = mínimo + canal", color=color.lime, linewidth=1, style=plot.style_stepline)
+pRed = plot(drawOriginal and showBounds ? redThreshold : na, "Umbral rojo = máximo - canal", color=color.red, linewidth=1, style=plot.style_stepline)
+fill(pLow, pGreen, color=showChannelFill ? color.new(color.lime, 87) : na, title="Distancia canal desde mínimo")
+fill(pHigh, pRed, color=showChannelFill ? color.new(color.red, 87) : na, title="Distancia canal desde máximo")
+float mayerHigh = ta.highest(mayer, channelLen)
+float mayerLow = ta.lowest(mayer, channelLen)
+plot(showRange and originalReady ? mayerHigh : na, "Máximo histórico móvil Mayer", color=color.new(color.orange, 30), style=plot.style_stepline)
+plot(showRange and originalReady ? mayerLow : na, "Mínimo histórico móvil Mayer", color=color.new(color.orange, 30), style=plot.style_stepline)
+plot(score, "Puntuación tendencia", display=display.data_window)
+plot(channel, "Canal", display=display.data_window)
+plot(amplitude, "Amplitud", display=display.data_window)
+plot(ma, "EMA sin regresión", display=display.data_window)
+plot(minExit, "Precio límite salida", display=display.data_window)
+plot(strategy.equity, "Patrimonio", display=display.data_window)
+plot(strategy.netprofit, "PNL cerrado", display=display.data_window)
+plot(strategy.openprofit, "PNL abierto", display=display.data_window)
+plot(equityQuote > 0 ? 100 * exposureValue / equityQuote : na, "Exposición (%)", display=display.data_window)
+
+var table panel = table.new(position.top_right, 2, 13, bgcolor=color.new(color.black, 10))
+if barstate.islast
+    bool blocked = profitOnly and not na(minExit) and (inLong ? close < minExit : close > minExit)
+    string status = not active ? "Fuera de fechas / calentamiento" : inPosition ? (exitSignal ? (blocked ? "Salida bloqueada" : "Salida habilitada") : "Mantener") : green and allowLong ? "Long habilitado" : red and allowShort ? "Short habilitado" : "Esperar"
+    table.cell(panel, 0, 0, "Estado", text_color=color.white)
+    table.cell(panel, 1, 0, status, text_color=trendColor)
+    table.cell(panel, 0, 1, "Posición", text_color=color.white)
+    table.cell(panel, 1, 1, inLong ? "Long" : inShort ? "Short" : "En efectivo", text_color=color.white)
+    table.cell(panel, 0, 2, "Límite salida", text_color=color.white)
+    table.cell(panel, 1, 2, inPosition and profitOnly ? str.tostring(minExit, format.mintick) : "—", text_color=color.white)
+    table.cell(panel, 0, 3, "PNL cerrado", text_color=color.white)
+    table.cell(panel, 1, 3, str.tostring(strategy.netprofit, "#.##"), text_color=color.white)
+    table.cell(panel, 0, 4, "PNL abierto", text_color=color.white)
+    table.cell(panel, 1, 4, str.tostring(strategy.openprofit, "#.##"), text_color=color.white)
+    table.cell(panel, 0, 5, "Patrimonio total", text_color=color.white)
+    table.cell(panel, 1, 5, str.tostring(strategy.equity, "#.##"), text_color=color.white)
+
+    table.cell(panel, 0, 6, "Rango Mayer (" + str.tostring(channelLen) + ")", text_color=color.white)
+    table.cell(panel, 1, 6, str.tostring(mayerHigh - mayerLow, "#.####"), text_color=color.white)
+    table.cell(panel, 0, 7, "Canal (" + str.tostring(channelPct) + "%)", text_color=color.white)
+    table.cell(panel, 1, 7, str.tostring(channel, "#.####"), text_color=color.white)
+    table.cell(panel, 0, 8, "Amplitud serie (" + str.tostring(trendLen) + ")", text_color=color.white)
+    table.cell(panel, 1, 8, str.tostring(amplitude, "#.####"), text_color=color.white)
+    table.cell(panel, 0, 9, "Serie evaluada", text_color=color.white)
+    table.cell(panel, 1, 9, str.tostring(evaluated, "#.####"), text_color=trendColor)
+    table.cell(panel, 0, 10, "Mínimo + canal", text_color=color.lime)
+    table.cell(panel, 1, 10, str.tostring(greenThreshold, "#.####"), text_color=color.white)
+    table.cell(panel, 0, 11, "Máximo - canal", text_color=color.red)
+    table.cell(panel, 1, 11, str.tostring(redThreshold, "#.####"), text_color=color.white)
+    string reason = na(score) ? "Calentamiento" : trendMode == "Pendiente simple" ? "Pendiente simple" : amplitude <= channel or channel <= 0 ? "Amplitud insuficiente" : green ? "Serie > mínimo + canal" : red ? "No verde; serie < máximo - canal" : "Sin condición"
+    table.cell(panel, 0, 12, "Motivo del color", text_color=color.white)
+    table.cell(panel, 1, 12, reason, text_color=trendColor)
