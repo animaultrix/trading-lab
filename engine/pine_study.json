@@ -1,0 +1,26 @@
+{
+  "kind": "Investigación",
+  "experiment_name": "Pine originales · BTCUSDT diario",
+  "symbols": ["BTCUSDT"],
+  "interval": "1d",
+  "market": "short_sim",
+  "data_start": "2017-08-17",
+  "start": "2020-01-01",
+  "holdout_start": "2024-01-01",
+  "end": "2026-01-01",
+  "folds": ["2022-01-01", "2023-01-01", "2024-01-01"],
+  "capital": 10000,
+  "min_trades": 3,
+  "costs": {"fee": 0.0015, "slippage_bps": 5, "reserve": 0.01},
+  "strategies": {
+    "sma": {"length": [100, 200, 300]},
+    "cross": {"fast": [20, 50], "slow": [120, 200]},
+    "donchian": {"entry": [40, 55], "exit": [10, 20]},
+    "supertrend": {"length": [7, 10], "factor": [2, 3]},
+    "mayer": {"ema": [25, 40, 55], "slope": [10, 20, 30]},
+    "pine_gold@1.0.0": {"periodo": [3, 5, 8], "multiplicador": [1.8, 2.2, 2.6]},
+    "pine_adaptive@1.0.0": {"periodo": [3, 5, 8], "mult": [1.5, 1.9, 2.3]},
+    "pine_donchian@1.0.0": {"dcPeriodo": [15, 22, 35], "dcEspera": [1, 2, 4]}
+  },
+  "stress": [{"fee": 0.003, "slippage_bps": 15}, {"fee": 0.005, "slippage_bps": 30}]
+}

@@ -1,0 +1,8 @@
+{
+  "id": "sma_laboratorio",
+  "version": "1.0.0",
+  "name": "SMA de laboratorio",
+  "description": "Entra por encima de la media simple y sale por debajo.",
+  "rule": "close_above_sma",
+  "defaults": {"length": 100}
+}
